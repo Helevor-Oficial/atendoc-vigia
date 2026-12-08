@@ -27,7 +27,11 @@
 #     seguidos de madrugada (MSF-510), sem a API estar fora do ar. Esse minuto
 #     vira aviso no resumo e não conta para o "fora do ar" (nem o zera). 503 com
 #     o banco ou a fila sem resposta, ou sem o JSON, é "fora do ar".
-# Qualquer alerta encerra o run com falha, e a falha vira o e-mail.
+# Qualquer alerta encerra o run com falha. A falha vira dois e-mails: o do
+# GitHub, só para quem escreveu o agendamento, e o do passo "Avisar o plantão",
+# pela Resend, para a lista do segredo ALERTA_PARA (Felipe, Diego e Bruno desde
+# 08/12/2026, para o plantão da virada). A lista fica em segredo porque o
+# repositório é público.
 #
 # À mão (Actions > vigia > Run workflow), para conferir ou provar um alerta no
 # staging: "alvos" = staging, "limite_lento" baixo (ex.: 0.05) prova o alerta
@@ -62,6 +66,11 @@ on:
         description: Endereço extra a testar (prova de queda; deixe vazio)
         required: false
         default: ""
+      avisar_por_email:
+        description: Mandar o e-mail do plantão também neste run manual (prova do aviso)
+        required: false
+        default: false
+        type: boolean
   schedule:
     - cron: "*/5 * * * *"
 
@@ -263,6 +272,37 @@ jobs:
           resumo
           if [ "${#alertas[@]}" -gt 0 ]; then
             for ((i = 0; i < ${#alertas[@]}; i++)); do echo "::error title=Atendoc::${alertas[i]}"; done
+            printf '%s\n' "${alertas[@]}" > "$RUNNER_TEMP/alertas.txt"
             exit 1
           fi
           echo "Sem alerta em ${rodada} rodadas."
+
+      - name: Avisar o plantão por e-mail
+        if: failure() && (github.event_name == 'schedule' || inputs.avisar_por_email)
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          ALERTA_PARA: ${{ secrets.ALERTA_PARA }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MANUAL: ${{ github.event_name != 'schedule' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RESEND_API_KEY}" ] || [ -z "${ALERTA_PARA}" ]; then
+            echo "::warning::sem RESEND_API_KEY ou ALERTA_PARA: e-mail do plantão não enviado"; exit 0
+          fi
+          if [ -s "$RUNNER_TEMP/alertas.txt" ]; then
+            alertas=$(cat "$RUNNER_TEMP/alertas.txt")
+          else
+            alertas="O vigia falhou antes de concluir os testes. Veja o run."
+          fi
+          assunto="Atendoc: alerta do vigia de fora da Contabo"
+          if [ "$MANUAL" = "true" ]; then assunto="[teste] $assunto"; fi
+          rodape="O vigia testa de fora da Contabo. Se o Uptime Kuma não avisou junto, a Contabo inteira ou a máquina do Teleport pode estar fora."
+          jq -n --arg para "$ALERTA_PARA" --arg assunto "$assunto" \
+            --arg texto "${alertas}"$'\n\n'"Run: ${RUN_URL}"$'\n\n'"${rodape}" \
+            '{from: "Atendoc Vigia <monitor@atendoc.com.br>",
+              to: ($para | split(",") | map(gsub("^ +| +$"; ""))),
+              subject: $assunto, text: $texto}' \
+            | curl -sS --fail-with-body -X POST https://api.resend.com/emails \
+                -H "Authorization: Bearer ${RESEND_API_KEY}" \
+                -H "Content-Type: application/json" --data-binary @- > /dev/null
+          echo "e-mail do plantão enviado"
