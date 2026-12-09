@@ -93,6 +93,8 @@ jobs:
       LIMITE_LENTO: ${{ inputs.limite_lento || '3' }}
       ALVOS: ${{ inputs.alvos || 'todos' }}
       ALVO_EXTRA: ${{ inputs.alvo_extra || '' }}
+      # Batimento no Uptime Kuma (monitor Push "atendoc-vigia batimento"): quem vigia o vigia.
+      KUMA_PUSH_URL: ${{ secrets.KUMA_PUSH_URL }}
     steps:
       - name: Testar a cada minuto
         run: |
@@ -157,6 +159,15 @@ jobs:
               grep -Eq '"fila" *: *"responde"' "$corpo"
           }
 
+          # Batimento: um GET na URL de push do Kuma a cada volta do laço. Se o
+          # Kuma ficar 15 minutos sem receber, avisa o plantão (e-mail da Resend)
+          # de que o vigia parou. Sem log da URL e sem derrubar o laço se falhar
+          # (o certificado do Kuma é autoassinado: -k).
+          batimento() {
+            [ -n "${KUMA_PUSH_URL:-}" ] || return 0
+            curl -sk --max-time 10 -o /dev/null "$KUMA_PUSH_URL" >/dev/null 2>&1 || true
+          }
+
           conferir_certificados() {
             local i host validade dias
             for ((i = 0; i < n; i++)); do
@@ -217,6 +228,7 @@ jobs:
           while [ "${#alertas[@]}" -eq 0 ] && [ "$(date +%s)" -lt "$fim" ]; do
             inicio=$(date +%s)
             rodada=$((rodada + 1))
+            batimento
             if [ $((rodada % 60)) -eq 0 ]; then conferir_certificados; fi
             linha="$(date '+%H:%M')"
             for ((i = 0; i < n; i++)); do
